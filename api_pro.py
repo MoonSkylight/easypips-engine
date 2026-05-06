@@ -9,7 +9,12 @@ app = FastAPI()
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:3000", "http://127.0.0.1:3000"],
+    allow_origins=[
+        "http://localhost:3000",
+        "http://127.0.0.1:3000",
+        "https://easypips-web.vercel.app",
+        "*",
+    ],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -20,7 +25,6 @@ SYMBOLS = {
     "OIL": "CL=F",
     "SP500": "^GSPC",
     "NASDAQ": "^IXIC",
-
     "EURUSD": "EURUSD=X",
     "GBPUSD": "GBPUSD=X",
     "USDJPY": "JPY=X",
@@ -28,7 +32,6 @@ SYMBOLS = {
     "USDCAD": "CAD=X",
     "AUDUSD": "AUDUSD=X",
     "NZDUSD": "NZDUSD=X",
-
     "EURJPY": "EURJPY=X",
     "GBPJPY": "GBPJPY=X",
     "EURGBP": "EURGBP=X",
@@ -43,7 +46,7 @@ CLOSED_SIGNALS = []
 ACTIVE_VALID_MINUTES = 30
 PENDING_VALID_MINUTES = 45
 
-MIN_ACTIVE_CONFIDENCE = 78
+MIN_ACTIVE_CONFIDENCE = 75
 MIN_PENDING_CONFIDENCE = 60
 MAX_ACTIVE_SIGNALS = 3
 MAX_PENDING_ORDERS = 6
@@ -61,7 +64,6 @@ def normalize_data(data):
         data.columns = [c[0] for c in data.columns]
 
     data = data.reset_index()
-
     data = data.rename(
         columns={
             "Datetime": "time",
@@ -73,7 +75,6 @@ def normalize_data(data):
             "Volume": "volume",
         }
     )
-
     return data
 
 
@@ -183,7 +184,6 @@ def close_signal(signal, result, price=None):
     signal["result"] = result
     signal["closed_at"] = now_utc().isoformat()
     signal["closed_price"] = price
-
     CLOSED_SIGNALS.insert(0, signal)
 
     while len(CLOSED_SIGNALS) > 100:
@@ -195,81 +195,59 @@ def cleanup_books():
 
     now = now_utc()
 
-    clean_active = []
-
+    active_clean = []
     for signal in ACTIVE_SIGNALS.values():
-        confidence = signal.get("confidence", 0)
-        valid_until = parse_time(signal.get("valid_until"))
-
-        if confidence < MIN_ACTIVE_CONFIDENCE:
-            close_signal(signal, "REMOVED_LOW_CONFIDENCE", signal.get("latest_price"))
-            continue
-
-        if now > valid_until:
+        if now > parse_time(signal.get("valid_until")):
             close_signal(signal, "EXPIRED", signal.get("latest_price"))
             continue
 
-        clean_active.append(signal)
+        if signal.get("confidence", 0) < MIN_ACTIVE_CONFIDENCE:
+            close_signal(signal, "REMOVED_LOW_CONFIDENCE", signal.get("latest_price"))
+            continue
 
-    best_active_by_market = {}
+        active_clean.append(signal)
 
-    for signal in clean_active:
+    best_active = {}
+    for signal in active_clean:
         market = signal.get("market")
-        current = best_active_by_market.get(market)
+        current = best_active.get(market)
 
-        if current is None:
-            best_active_by_market[market] = signal
-        elif quality_rank(signal) > quality_rank(current):
-            close_signal(current, "REPLACED_BY_BETTER_SIGNAL", current.get("latest_price"))
-            best_active_by_market[market] = signal
+        if current is None or quality_rank(signal) > quality_rank(current):
+            if current:
+                close_signal(current, "REPLACED_BY_BETTER_SIGNAL", current.get("latest_price"))
+            best_active[market] = signal
         else:
             close_signal(signal, "REMOVED_DUPLICATE", signal.get("latest_price"))
 
-    clean_active = sorted(
-        best_active_by_market.values(),
-        key=quality_rank,
-        reverse=True,
-    )[:MAX_ACTIVE_SIGNALS]
+    active_sorted = sorted(best_active.values(), key=quality_rank, reverse=True)[:MAX_ACTIVE_SIGNALS]
+    ACTIVE_SIGNALS = {s["id"]: s for s in active_sorted}
 
-    ACTIVE_SIGNALS = {signal["id"]: signal for signal in clean_active}
-
-    clean_pending = []
-
+    pending_clean = []
     for order in PENDING_ORDERS.values():
-        confidence = order.get("confidence", 0)
-        valid_until = parse_time(order.get("valid_until"))
-
-        if confidence < MIN_PENDING_CONFIDENCE:
-            close_signal(order, "PENDING_REMOVED_LOW_CONFIDENCE", order.get("latest_price"))
-            continue
-
-        if now > valid_until:
+        if now > parse_time(order.get("valid_until")):
             close_signal(order, "PENDING_EXPIRED", order.get("latest_price"))
             continue
 
-        clean_pending.append(order)
+        if order.get("confidence", 0) < MIN_PENDING_CONFIDENCE:
+            close_signal(order, "PENDING_REMOVED_LOW_CONFIDENCE", order.get("latest_price"))
+            continue
 
-    best_pending_by_market = {}
+        pending_clean.append(order)
 
-    for order in clean_pending:
+    best_pending = {}
+    for order in pending_clean:
         market = order.get("market")
-        current = best_pending_by_market.get(market)
+        current = best_pending.get(market)
 
-        if current is None:
-            best_pending_by_market[market] = order
-        elif quality_rank(order) > quality_rank(current):
-            close_signal(current, "PENDING_REPLACED_BY_BETTER_ORDER", current.get("latest_price"))
-            best_pending_by_market[market] = order
+        if current is None or quality_rank(order) > quality_rank(current):
+            if current:
+                close_signal(current, "PENDING_REPLACED_BY_BETTER_ORDER", current.get("latest_price"))
+            best_pending[market] = order
         else:
             close_signal(order, "PENDING_REMOVED_DUPLICATE", order.get("latest_price"))
 
-    clean_pending = sorted(
-        best_pending_by_market.values(),
-        key=quality_rank,
-        reverse=True,
-    )[:MAX_PENDING_ORDERS]
-
-    PENDING_ORDERS = {order["id"]: order for order in clean_pending}
+    pending_sorted = sorted(best_pending.values(), key=quality_rank, reverse=True)[:MAX_PENDING_ORDERS]
+    PENDING_ORDERS = {p["id"]: p for p in pending_sorted}
 
 
 def decorate_active(signal_data, data, interval):
@@ -303,37 +281,35 @@ def create_pending(signal_data, data, interval):
     votes = signal_data.get("strategy_votes", {})
     bias, score, opposite_score, reasons = score_bias(votes)
 
-    if bias == "WAIT" or score < 36 or score <= opposite_score + 8:
+    if bias == "WAIT" or score < 30 or score <= opposite_score + 5:
         return None
 
     price = latest_price(data)
-
     if price is None:
         return None
 
     a = atr(data)
     published_at = now_utc()
     valid_until = published_at + timedelta(minutes=PENDING_VALID_MINUTES)
-
     confidence = min(88, score + 22)
 
     if confidence < MIN_PENDING_CONFIDENCE:
         return None
 
     if bias == "BUY":
-        trigger = price + a * 0.45
-        sl = price - a * 1.15
-        tp1 = trigger + a * 1.6
-        tp2 = trigger + a * 2.5
-        tp3 = trigger + a * 3.4
+        trigger = price + a * 0.35
+        sl = price - a * 1.10
+        tp1 = trigger + a * 1.20
+        tp2 = trigger + a * 2.00
+        tp3 = trigger + a * 3.00
         display = "PENDING BUY"
         order_type = "BUY STOP"
     else:
-        trigger = price - a * 0.45
-        sl = price + a * 1.15
-        tp1 = trigger - a * 1.6
-        tp2 = trigger - a * 2.5
-        tp3 = trigger - a * 3.4
+        trigger = price - a * 0.35
+        sl = price + a * 1.10
+        tp1 = trigger - a * 1.20
+        tp2 = trigger - a * 2.00
+        tp3 = trigger - a * 3.00
         display = "PENDING SELL"
         order_type = "SELL STOP"
 
@@ -363,13 +339,12 @@ def create_pending(signal_data, data, interval):
 
 def upsert_active_signal(active):
     same_market = [
-        key for key, signal in ACTIVE_SIGNALS.items()
-        if signal.get("market") == active.get("market")
+        key for key, old in ACTIVE_SIGNALS.items()
+        if old.get("market") == active.get("market")
     ]
 
     for key in same_market:
         old = ACTIVE_SIGNALS[key]
-
         if quality_rank(active) > quality_rank(old):
             close_signal(old, "REPLACED_BY_BETTER_SIGNAL", old.get("latest_price"))
             del ACTIVE_SIGNALS[key]
@@ -387,7 +362,6 @@ def upsert_pending_order(order):
 
     for key in same_market:
         old = PENDING_ORDERS[key]
-
         if quality_rank(order) > quality_rank(old):
             close_signal(old, "PENDING_REPLACED_BY_BETTER_ORDER", old.get("latest_price"))
             del PENDING_ORDERS[key]
@@ -409,9 +383,8 @@ def update_signal_results(price_map):
             continue
 
         signal["latest_price"] = price
-        valid_until = parse_time(signal.get("valid_until"))
 
-        if now > valid_until:
+        if now > parse_time(signal.get("valid_until")):
             close_signal(signal, "EXPIRED", price)
             del ACTIVE_SIGNALS[key]
             continue
@@ -445,9 +418,8 @@ def update_signal_results(price_map):
             continue
 
         order["latest_price"] = price
-        valid_until = parse_time(order.get("valid_until"))
 
-        if now > valid_until:
+        if now > parse_time(order.get("valid_until")):
             close_signal(order, "PENDING_EXPIRED", price)
             del PENDING_ORDERS[key]
             continue
@@ -482,7 +454,7 @@ def update_signal_results(price_map):
             upsert_active_signal(active)
             del PENDING_ORDERS[key]
 
-        elif order["bias"] == "SELL" and price <= order["trigger_price"]:
+        if order["bias"] == "SELL" and price <= order["trigger_price"]:
             active = {
                 "id": order["id"],
                 "market": order["market"],
@@ -517,7 +489,7 @@ def update_signal_results(price_map):
 def home():
     return {
         "status": "online",
-        "message": "EasyPips balanced high-accuracy live engine running",
+        "message": "EasyPips balanced performance engine running",
         "markets": list(SYMBOLS.keys()),
     }
 
@@ -547,10 +519,7 @@ def signal_book():
             "updated_at": now_utc().isoformat(),
             "min_active_confidence": MIN_ACTIVE_CONFIDENCE,
             "min_pending_confidence": MIN_PENDING_CONFIDENCE,
-            "max_active_signals": MAX_ACTIVE_SIGNALS,
-            "max_pending_orders": MAX_PENDING_ORDERS,
-            "accuracy_mode": "BALANCED_HIGH",
-            "duplicate_cleanup": "ON",
+            "mode": "BALANCED_PERFORMANCE",
         },
     }
 
@@ -616,9 +585,6 @@ def pro_signals(interval: str = "5m"):
             "updated_at": now_utc().isoformat(),
             "min_active_confidence": MIN_ACTIVE_CONFIDENCE,
             "min_pending_confidence": MIN_PENDING_CONFIDENCE,
-            "max_active_signals": MAX_ACTIVE_SIGNALS,
-            "max_pending_orders": MAX_PENDING_ORDERS,
-            "accuracy_mode": "BALANCED_HIGH",
-            "duplicate_cleanup": "ON",
+            "mode": "BALANCED_PERFORMANCE",
         },
     }
