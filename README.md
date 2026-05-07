@@ -1,118 +1,92 @@
-# EasyPips AI Engine
+# EasyPips Pro Engine
 
-Starter Python backend for BUY / SELL / WAIT trading analysis.
+EasyPips Pro Engine is a FastAPI-based trading signal backend built for a Next.js dashboard. It scans multiple markets, scores trade setups, manages active and pending signals, and returns frontend-ready JSON responses.
 
-Markets included:
+## Features
+
+- Multi-market signal scanning
+- BUY, SELL, and WAIT decisions
+- EMA, VWAP, RSI, breakout, and candle confirmation logic
+- ATR-based stop loss and TP1, TP2, TP3
+- Active trades, pending setups, and closed history tracking
+- Signal confidence scoring
+- JSON endpoints for dashboard integration
+- Local development with free yfinance market data
+
+## Project files
+
+- `api_pro.py` — main professional backend API
+- `engine.py` — reusable signal engine
+- `test_engine.py` — local engine test script
+- `signal_history.json` — saved signal history
+- `requirements.txt` — backend dependencies
+
+## Supported markets
 
 - XAUUSD
-- EURUSD
-- GBPJPY
-- AUDUSD
 - OIL
+- SP500
+- NASDAQ
+- EURUSD
+- GBPUSD
+- USDJPY
+- USDCHF
+- USDCAD
+- AUDUSD
+- NZDUSD
+- EURJPY
+- GBPJPY
+- EURGBP
+- AUDJPY
+- EURAUD
 
-> This is an analysis/testing engine only. It is not financial advice.
-
-## 1. Install
+## Install
 
 ```bash
 pip install -r requirements.txt
 ```
 
-## 2. Run API
+## Run backend
 
 ```bash
-uvicorn api:app --reload
+python api_pro.py
 ```
 
-Open:
+## API endpoints
+
+Open these in your browser:
 
 ```text
 http://127.0.0.1:8000
-http://127.0.0.1:8000/signal/EURUSD
-http://127.0.0.1:8000/signals
+http://127.0.0.1:8000/health
+http://127.0.0.1:8000/signal-book
+http://127.0.0.1:8000/pro-signals?interval=5m
 ```
 
-## 3. Run test
+## Run engine test
 
 ```bash
 python test_engine.py
 ```
 
-## 4. Connect Next.js
+## Connect frontend
 
-```js
-const res = await fetch("http://127.0.0.1:8000/signal/EURUSD");
-const signal = await res.json();
-console.log(signal);
+In the Next.js frontend project, create `.env.local`:
+
+```env
+NEXT_PUBLIC_API_URL=http://127.0.0.1:8000
+```
+
+Then run the frontend:
+
+```bash
+npm run dev
 ```
 
 ## Notes
 
-- Free market data uses yfinance for testing.
-- Gold and Oil use futures proxies: GC=F and CL=F.
-- For production, replace yfinance with a more stable broker/data API.
-
-## Scalping strategy module
-
-The project now includes `scalping.py`, a separate rule-based scalping module for 1m, 5m, and 15m analysis.
-
-It checks:
-
-- Fast EMA alignment: 9 EMA, 21 EMA, 50 EMA
-- Rolling VWAP bias
-- Liquidity sweep and rejection
-- Rejection candle confirmation
-- Short impulse confirmation
-- ATR-based stop loss, TP1, and TP2
-
-Run the normal swing/intraday signal:
-
-```bash
-curl http://127.0.0.1:8000/signal/EURUSD
-```
-
-Run the scalping signal:
-
-```bash
-curl "http://127.0.0.1:8000/scalp/EURUSD?interval=5m"
-```
-
-Run all 5 scalping markets:
-
-```bash
-curl "http://127.0.0.1:8000/scalps?interval=5m"
-```
-
-Supported scalping intervals:
-
-- 1m
-- 5m
-- 15m
-
-Important: this is an educational analysis engine, not financial advice. Always backtest before using any strategy with real money.
-
-## Added strategy modules
-
-This version includes extra strategy modules inspired by the YouTube links provided. I could verify one video title directly and found third-party public notes for the earlier Fabio/ICT-style scalping video, but YouTube did not expose full transcripts through the search/open tools. So these are implemented as transparent, editable rule-based modules rather than copied secret/proprietary rules.
-
-Strategy endpoints:
-
-```bash
-# One specific strategy
-http://127.0.0.1:8000/strategy/ict/EURUSD?interval=5m
-http://127.0.0.1:8000/strategy/price_action/EURUSD?interval=5m
-http://127.0.0.1:8000/strategy/orb/EURUSD?interval=5m
-http://127.0.0.1:8000/strategy/algo/EURUSD?interval=5m
-
-# Combined AI vote across all strategies
-http://127.0.0.1:8000/ai-combo/EURUSD?interval=5m
-```
-
-Included strategies:
-
-- `ict`: liquidity sweep, order-block style zone, rejection candle, trend confluence.
-- `price_action`: EMA 20/50, VWAP, volume expansion, breakout/breakdown pressure.
-- `orb`: opening-range-breakout approximation.
-- `algo`: confluence filter combining trend, non-choppy market, SMC trigger, support/resistance.
-
-Important: use these for demo/backtesting first. Do not use live money until the engine has been tested on your selected symbols and timeframes.
+- This is analysis software only, not financial advice.
+- yfinance is acceptable for testing and development, but it is not ideal for production-grade trade execution.
+- Gold uses `GC=F` and oil uses `CL=F` as market proxies.
+- If the dashboard becomes cluttered with old signals, clear `signal_history.json` and restart the backend.
+- For production, replace free market data with a stable low-latency provider.

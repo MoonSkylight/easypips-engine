@@ -1,6 +1,8 @@
-from fastapi import FastAPI
+from fastapi import FastAPI, Query, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from datetime import datetime, timedelta, timezone
+from typing import Dict, Set, Any
+import asyncio
 import yfinance as yf
 
 from engine import EasyPipsEngine
@@ -46,10 +48,67 @@ CLOSED_SIGNALS = []
 ACTIVE_VALID_MINUTES = 30
 PENDING_VALID_MINUTES = 45
 
-MIN_ACTIVE_CONFIDENCE = 75
-MIN_PENDING_CONFIDENCE = 60
-MAX_ACTIVE_SIGNALS = 3
-MAX_PENDING_ORDERS = 6
+MIN_ACTIVE_CONFIDENCE = 80
+MIN_PENDING_CONFIDENCE = 70
+MAX_ACTIVE_SIGNALS = 2
+MAX_PENDING_ORDERS = 3
+
+
+class WebSocketManager:
+    def __init__(self):
+        self.active_connections: Set[WebSocket] = set()
+        self.market_subscriptions: Dict[str, Set[WebSocket]] = {}
+
+    async def connect(self, websocket: WebSocket):
+        await websocket.accept()
+        self.active_connections.add(websocket)
+
+    def disconnect(self, websocket: WebSocket):
+        self.active_connections.discard(websocket)
+        for sockets in self.market_subscriptions.values():
+            sockets.discard(websocket)
+
+    async def subscribe(self, websocket: WebSocket, market: str):
+        market = market.upper()
+        if market not in self.market_subscriptions:
+            self.market_subscriptions[market] = set()
+        self.market_subscriptions[market].add(websocket)
+
+    async def unsubscribe(self, websocket: WebSocket, market: str):
+        market = market.upper()
+        if market in self.market_subscriptions:
+            self.market_subscriptions[market].discard(websocket)
+
+    async def send_json(self, websocket: WebSocket, payload: dict):
+        try:
+            await websocket.send_json(payload)
+        except Exception:
+            self.disconnect(websocket)
+
+    async def broadcast_all(self, payload: dict):
+        dead = []
+        for ws in list(self.active_connections):
+            try:
+                await ws.send_json(payload)
+            except Exception:
+                dead.append(ws)
+        for ws in dead:
+            self.disconnect(ws)
+
+    async def broadcast_market(self, market: str, payload: dict):
+        market = market.upper()
+        sockets = self.market_subscriptions.get(market, set())
+        dead = []
+        for ws in list(sockets):
+            try:
+                await ws.send_json(payload)
+            except Exception:
+                dead.append(ws)
+        for ws in dead:
+            self.disconnect(ws)
+
+
+ws_manager = WebSocketManager()
 
 
 def now_utc():
@@ -75,12 +134,24 @@ def normalize_data(data):
             "Volume": "volume",
         }
     )
+
+    required = ["time", "open", "high", "low", "close"]
+    for col in required:
+        if col not in data.columns:
+            return None
+
+    if "volume" not in data.columns:
+        data["volume"] = 0
+
+    data = data[["time", "open", "high", "low", "close", "volume"]].copy()
+    data = data.dropna(subset=["time", "open", "high", "low", "close"])
+    data["time"] = data["time"].astype(str)
+
     return data
 
 
 def get_market_data(market: str, interval: str):
     symbol = SYMBOLS.get(market.upper())
-
     if not symbol:
         return None
 
@@ -147,9 +218,14 @@ def score_bias(strategy_votes):
     sell_reasons = []
 
     for vote in strategy_votes.values():
-        direction = vote.get("direction")
-        score = vote.get("score", 0)
-        reasons = vote.get("reasons", [])
+        if isinstance(vote, tuple):
+            direction = vote[0]
+            score = vote[1] if len(vote) > 1 else 0
+            reasons = []
+        else:
+            direction = vote.get("direction")
+            score = vote.get("score", 0)
+            reasons = vote.get("reasons", [])
 
         if direction == "BUY":
             buy_score += score
@@ -485,6 +561,104 @@ def update_signal_results(price_map):
             del PENDING_ORDERS[key]
 
 
+def build_chart_levels(signal_data):
+    if not signal_data:
+        return None
+
+    return {
+        "decision": signal_data.get("decision"),
+        "display_decision": signal_data.get("display_decision") or signal_data.get("decision"),
+        "entry": signal_data.get("entry") or signal_data.get("trigger_price"),
+        "stop_loss": signal_data.get("stop_loss"),
+        "tp1": signal_data.get("tp1"),
+        "tp2": signal_data.get("tp2"),
+        "tp3": signal_data.get("tp3"),
+        "confidence": signal_data.get("confidence"),
+        "latest_price": signal_data.get("latest_price"),
+        "timeframe": signal_data.get("timeframe"),
+    }
+
+
+def candle_payload(data, limit: int = 200):
+    if data is None or len(data) == 0:
+        return []
+
+    df = data.tail(limit).copy()
+
+    rows = []
+    for _, row in df.iterrows():
+        rows.append(
+            {
+                "time": str(row["time"]),
+                "open": float(row["open"]),
+                "high": float(row["high"]),
+                "low": float(row["low"]),
+                "close": float(row["close"]),
+                "volume": float(row["volume"]) if row["volume"] == row["volume"] else 0.0,
+            }
+        )
+    return rows
+
+
+async def build_market_snapshot(market: str, interval: str = "5m", limit: int = 120) -> dict | None:
+    data = get_market_data(market, interval)
+    if data is None or len(data) == 0:
+        return None
+
+    signal_data = None
+    try:
+        engine = EasyPipsEngine(market, data, interval)
+        signal = engine.analyze()
+        signal_data = signal.__dict__.copy()
+        signal_data["latest_price"] = latest_price(data)
+        signal_data["timeframe"] = interval
+        signal_data["display_decision"] = (
+            "STRONG BUY"
+            if signal_data.get("decision") == "BUY"
+            else "STRONG SELL"
+            if signal_data.get("decision") == "SELL"
+            else "WAIT"
+        )
+    except Exception:
+        signal_data = None
+
+    return {
+        "type": "market_snapshot",
+        "market": market,
+        "interval": interval,
+        "updated_at": now_utc().isoformat(),
+        "latest_price": latest_price(data),
+        "candles": candle_payload(data, limit),
+        "levels": build_chart_levels(signal_data),
+    }
+
+
+async def broadcast_signal_book_snapshot():
+    cleanup_books()
+    active = sorted(ACTIVE_SIGNALS.values(), key=quality_rank, reverse=True)
+    pending = sorted(PENDING_ORDERS.values(), key=quality_rank, reverse=True)
+
+    await ws_manager.broadcast_all(
+        {
+            "type": "signal_book",
+            "data": {
+                "top_trade": active[0] if active else None,
+                "top_pending": pending[0] if pending else None,
+                "active": active,
+                "pending": pending,
+                "closed": CLOSED_SIGNALS[:20],
+                "summary": {
+                    "active_count": len(active),
+                    "pending_count": len(pending),
+                    "closed_count": len(CLOSED_SIGNALS),
+                    "updated_at": now_utc().isoformat(),
+                    "mode": "BALANCED_PERFORMANCE",
+                },
+            },
+        }
+    )
+
+
 @app.get("/")
 def home():
     return {
@@ -550,12 +724,12 @@ def pro_signals(interval: str = "5m"):
 
             if signal_data["decision"] in ["BUY", "SELL"]:
                 if signal_data.get("confidence", 0) >= MIN_ACTIVE_CONFIDENCE:
-                    active = decorate_active(signal_data, data, interval)
+                    active = decorate_active(signal_data.copy(), data, interval)
                     upsert_active_signal(active)
-            else:
-                order = create_pending(signal_data, data, interval)
-                if order:
-                    upsert_pending_order(order)
+                else:
+                    order = create_pending(signal_data.copy(), data, interval)
+                    if order:
+                        upsert_pending_order(order)
 
         except Exception as e:
             latest_scan[market] = {
@@ -588,3 +762,187 @@ def pro_signals(interval: str = "5m"):
             "mode": "BALANCED_PERFORMANCE",
         },
     }
+
+
+@app.get("/candles")
+def candles(
+    market: str = Query(..., description="Market name, e.g. EURUSD"),
+    interval: str = Query("5m", description="Chart interval, e.g. 5m, 15m, 1h"),
+    limit: int = Query(120, ge=20, le=500),
+):
+    market = market.upper()
+
+    if market not in SYMBOLS:
+        return {
+            "status": "error",
+            "message": f"Unsupported market: {market}",
+            "candles": [],
+        }
+
+    data = get_market_data(market, interval)
+    if data is None or len(data) == 0:
+        return {
+            "status": "error",
+            "message": f"No candle data available for {market}",
+            "candles": [],
+        }
+
+    signal_data = None
+    try:
+        engine = EasyPipsEngine(market, data, interval)
+        signal = engine.analyze()
+        signal_data = signal.__dict__.copy()
+        signal_data["latest_price"] = latest_price(data)
+        signal_data["timeframe"] = interval
+        signal_data["display_decision"] = (
+            "STRONG BUY"
+            if signal_data.get("decision") == "BUY"
+            else "STRONG SELL"
+            if signal_data.get("decision") == "SELL"
+            else "WAIT"
+        )
+    except Exception:
+        signal_data = None
+
+    candles_out = candle_payload(data, limit)
+
+    return {
+        "status": "ok",
+        "market": market,
+        "interval": interval,
+        "count": len(candles_out),
+        "updated_at": now_utc().isoformat(),
+        "latest_price": latest_price(data),
+        "candles": candles_out,
+        "levels": build_chart_levels(signal_data),
+    }
+
+
+@app.websocket("/ws")
+async def websocket_endpoint(websocket: WebSocket):
+    await ws_manager.connect(websocket)
+
+    try:
+        await ws_manager.send_json(
+            websocket,
+            {
+                "type": "welcome",
+                "message": "EasyPips WebSocket connected",
+                "markets": list(SYMBOLS.keys()),
+                "timestamp": now_utc().isoformat(),
+            },
+        )
+
+        while True:
+            message = await websocket.receive_json()
+            action = message.get("action")
+
+            if action == "ping":
+                await ws_manager.send_json(
+                    websocket,
+                    {"type": "pong", "timestamp": now_utc().isoformat()},
+                )
+
+            elif action == "subscribe_market":
+                market = str(message.get("market", "")).upper()
+                interval = str(message.get("interval", "5m"))
+                limit = int(message.get("limit", 120))
+
+                if market in SYMBOLS:
+                    await ws_manager.subscribe(websocket, market)
+                    snapshot = await build_market_snapshot(market, interval, limit)
+                    await ws_manager.send_json(
+                        websocket,
+                        {
+                            "type": "subscribed",
+                            "market": market,
+                            "interval": interval,
+                            "timestamp": now_utc().isoformat(),
+                        },
+                    )
+                    if snapshot:
+                        await ws_manager.send_json(websocket, snapshot)
+                else:
+                    await ws_manager.send_json(
+                        websocket,
+                        {
+                            "type": "error",
+                            "message": f"Unsupported market: {market}",
+                        },
+                    )
+
+            elif action == "unsubscribe_market":
+                market = str(message.get("market", "")).upper()
+                await ws_manager.unsubscribe(websocket, market)
+                await ws_manager.send_json(
+                    websocket,
+                    {
+                        "type": "unsubscribed",
+                        "market": market,
+                        "timestamp": now_utc().isoformat(),
+                    },
+                )
+
+            elif action == "get_signal_book":
+                cleanup_books()
+                active = sorted(ACTIVE_SIGNALS.values(), key=quality_rank, reverse=True)
+                pending = sorted(PENDING_ORDERS.values(), key=quality_rank, reverse=True)
+
+                await ws_manager.send_json(
+                    websocket,
+                    {
+                        "type": "signal_book",
+                        "data": {
+                            "top_trade": active[0] if active else None,
+                            "top_pending": pending[0] if pending else None,
+                            "active": active,
+                            "pending": pending,
+                            "closed": CLOSED_SIGNALS[:20],
+                            "summary": {
+                                "active_count": len(active),
+                                "pending_count": len(pending),
+                                "closed_count": len(CLOSED_SIGNALS),
+                                "updated_at": now_utc().isoformat(),
+                                "mode": "BALANCED_PERFORMANCE",
+                            },
+                        },
+                    },
+                )
+
+            else:
+                await ws_manager.send_json(
+                    websocket,
+                    {
+                        "type": "error",
+                        "message": "Unknown action",
+                    },
+                )
+
+    except WebSocketDisconnect:
+        ws_manager.disconnect(websocket)
+    except Exception:
+        ws_manager.disconnect(websocket)
+
+
+@app.on_event("startup")
+async def startup_event():
+    asyncio.create_task(background_market_broadcast())
+
+
+async def background_market_broadcast():
+    while True:
+        try:
+            await broadcast_signal_book_snapshot()
+
+            subscribed_markets = list(ws_manager.market_subscriptions.keys())
+            for market in subscribed_markets:
+                if not ws_manager.market_subscriptions.get(market):
+                    continue
+                snapshot = await build_market_snapshot(market, "5m", 120)
+                if snapshot:
+                    await ws_manager.broadcast_market(market, snapshot)
+
+        except Exception:
+            pass
+
+        await asyncio.sleep(15)
